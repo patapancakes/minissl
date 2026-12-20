@@ -52,7 +52,7 @@ func (c *Conn) handshake() error {
 		finishHash.Write(clientHelloHeader[2:])
 	} else {
 		clientHelloLen = int(binary.BigEndian.Uint16(clientHelloHeader[3:]))
-		if clientHelloLen < 0x34 {
+		if clientHelloLen < 0x29 {
 			return errors.New("short client hello")
 		}
 	}
@@ -100,7 +100,7 @@ func (c *Conn) handshake() error {
 			}
 		}
 
-		clientVersion = clientHello[4 : 4+1]
+		clientVersion = clientHello[4 : 4+2]
 		clientRandom = clientHello[6 : 6+32]
 	}
 

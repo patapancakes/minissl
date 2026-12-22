@@ -53,6 +53,23 @@ func readRecord(r io.Reader) (rec record, err error) {
 	return
 }
 
+func makeRecord(contentType byte, version uint16, fragment []byte) []byte {
+	b := make([]byte, 0, 1+2+2+len(fragment))
+	b = append(b, contentType)
+	b = binary.BigEndian.AppendUint16(b, version)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(fragment)))
+	b = append(b, fragment...)
+	return b
+}
+
+func makeHandshake(msgType byte, body []byte) []byte {
+	b := make([]byte, 0, 1+3+len(body))
+	b = append(b, msgType)
+	b = appendUint24(b, uint32(len(body)))
+	b = append(b, body...)
+	return b
+}
+
 func exportRC4Key(key, clientRandom, serverRandom []byte, client bool) []byte {
 	h := md5.New()
 	h.Write(key)

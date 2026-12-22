@@ -13,7 +13,7 @@ import (
 
 type session struct {
 	net.Conn
-	version              []byte
+	version              uint16
 	cipher, clientCipher cipher.Stream
 	mac                  MAC
 	seq                  uint64
@@ -61,10 +61,8 @@ func (s *session) Read(b []byte) (n int, err error) {
 func (s *session) Write(b []byte) (n int, err error) {
 	var written int
 	for chunk := range slices.Chunk(b, 0x4000-5-md5.Size) {
-		record := append([]byte{0x17}, s.version...)
-		record = binary.BigEndian.AppendUint16(record, uint16(len(chunk)))
-
-		_, err := s.Conn.Write(s.encrypt(chunk, record))
+		// Application Data
+		_, err := s.Conn.Write(s.encrypt(makeRecord(0x17, s.version, chunk)))
 		if err != nil {
 			return written, err
 		}
@@ -75,17 +73,16 @@ func (s *session) Write(b []byte) (n int, err error) {
 	return written, nil
 }
 
-func (s *session) encrypt(payload []byte, record []byte) []byte {
+func (s *session) encrypt(payload []byte) []byte {
 	// append MAC
-	payload = append(payload, s.mac.MAC(nil, binary.BigEndian.AppendUint64(nil, s.seq), record, payload, nil)...)
+	payload = append(payload, s.mac.MAC(nil, binary.BigEndian.AppendUint64(nil, s.seq), payload[:5], payload[5:], nil)...)
 	s.seq++
 
 	// update length
-	binary.BigEndian.PutUint16(record[3:], uint16(len(payload)))
+	binary.BigEndian.PutUint16(payload[3:], uint16(len(payload[5:])))
 
 	// encrypt
-	s.cipher.XORKeyStream(payload, payload)
-	record = append(record, payload...)
+	s.cipher.XORKeyStream(payload[5:], payload[5:])
 
-	return record
+	return payload
 }

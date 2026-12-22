@@ -1,4 +1,4 @@
-module github.com/patapancakes/sslspoof
+module github.com/patapancakes/minissl
 
 go 1.27.1
 

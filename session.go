@@ -1,4 +1,4 @@
-package sslspoof
+package minissl
 
 import (
 	"bytes"
@@ -13,8 +13,9 @@ import (
 
 type session struct {
 	net.Conn
+	version              []byte
 	cipher, clientCipher cipher.Stream
-	macFn                macFunction
+	mac                  MAC
 	seq                  uint64
 	plaintext            bytes.Buffer
 }
@@ -60,11 +61,10 @@ func (s *session) Read(b []byte) (n int, err error) {
 func (s *session) Write(b []byte) (n int, err error) {
 	var written int
 	for chunk := range slices.Chunk(b, 0x4000-5-md5.Size) {
-		record := []byte{0x17, 0x03, 0x00}
+		record := append([]byte{0x17}, s.version...)
 		record = binary.BigEndian.AppendUint16(record, uint16(len(chunk)))
 
-		record, s.seq = encrypt(s.macFn, s.seq, s.cipher, chunk, record)
-		_, err := s.Conn.Write(record)
+		_, err := s.Conn.Write(s.encrypt(chunk, record))
 		if err != nil {
 			return written, err
 		}
@@ -73,4 +73,19 @@ func (s *session) Write(b []byte) (n int, err error) {
 	}
 
 	return written, nil
+}
+
+func (s *session) encrypt(payload []byte, record []byte) []byte {
+	// append MAC
+	payload = append(payload, s.mac.MAC(nil, binary.BigEndian.AppendUint64(nil, s.seq), record, payload, nil)...)
+	s.seq++
+
+	// update length
+	binary.BigEndian.PutUint16(record[3:], uint16(len(payload)))
+
+	// encrypt
+	s.cipher.XORKeyStream(payload, payload)
+	record = append(record, payload...)
+
+	return record
 }

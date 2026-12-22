@@ -1,4 +1,4 @@
-package sslspoof
+package spoof
 
 import (
 	"crypto"

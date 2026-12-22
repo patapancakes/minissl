@@ -1,11 +1,13 @@
-package sslspoof
+package minissl
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/rc4"
 	"crypto/rsa"
+	"crypto/sha1"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -37,7 +39,6 @@ func (c *Conn) handshake() error {
 	}
 
 	isSSL2 := clientHelloHeader[0] == 0x80
-	finishHash := newFinishedHash()
 
 	var clientHelloLen int
 	if isSSL2 {
@@ -48,8 +49,6 @@ func (c *Conn) handshake() error {
 
 		// taken by clientHelloHeader
 		clientHelloLen -= 3
-
-		finishHash.Write(clientHelloHeader[2:])
 	} else {
 		clientHelloLen = int(binary.BigEndian.Uint16(clientHelloHeader[3:]))
 		if clientHelloLen < 0x29 {
@@ -62,7 +61,8 @@ func (c *Conn) handshake() error {
 		return err
 	}
 
-	needsWeak := weakKey != nil
+	needsWeak := true
+
 	var clientVersion []byte
 	var clientRandom []byte
 
@@ -104,16 +104,23 @@ func (c *Conn) handshake() error {
 		clientRandom = clientHello[6 : 6+32]
 	}
 
+	clientVersionInt := binary.BigEndian.Uint16(clientVersion)
+
+	finishHash := newFinishedHash(clientVersionInt)
+	if isSSL2 {
+		finishHash.Write(clientHelloHeader[2:])
+	}
+
 	finishHash.Write(clientHello)
 
 	// Server Hello
 	serverHello := []byte{
-		0x16,       // content type (Handshake)
-		0x03, 0x00, // version (SSLv3)
+		0x16,                               // content type (Handshake)
+		clientVersion[0], clientVersion[1], // version
 		0x00, 0x2A, // record length (42)
 		0x02,             // handshake type (Server Hello)
 		0x00, 0x00, 0x26, // length (38)
-		0x03, 0x00, // version (SSLv3)
+		clientVersion[0], clientVersion[1], // version
 	}
 
 	// server random
@@ -139,38 +146,29 @@ func (c *Conn) handshake() error {
 	c.Conn.Write(serverHello)
 
 	// Certificates
-	cert := c.listener.cert
-	certKey := authorityKey
-	if needsWeak {
-		cert = c.listener.weakCert
-		certKey = weakKey
-	}
-
-	certs := [][]byte{cert, authorityCert.Raw, intermediateCert.Raw}
-
 	var certsLen int
-	for _, cert := range certs {
+	for _, cert := range c.listener.certificates {
 		certsLen += len(cert)
 	}
 
 	certificates := []byte{
-		0x16,       // content type (Handshake)
-		0x03, 0x00, // version (SSLv3)
+		0x16,                               // content type (Handshake)
+		clientVersion[0], clientVersion[1], // version
 	}
 
 	// length of record
-	certificates = binary.BigEndian.AppendUint16(certificates, uint16(4+3+(len(certs)*3)+certsLen))
+	certificates = binary.BigEndian.AppendUint16(certificates, uint16(4+3+(len(c.listener.certificates)*3)+certsLen))
 
 	// handshake type (Certificate)
 	certificates = append(certificates, 0x0B)
 
 	// length of handshake message
-	certificates = appendUint24(certificates, uint32(3+(len(certs)*3)+certsLen))
+	certificates = appendUint24(certificates, uint32(3+(len(c.listener.certificates)*3)+certsLen))
 
 	// length of certificates
-	certificates = appendUint24(certificates, uint32((len(certs)*3)+certsLen))
+	certificates = appendUint24(certificates, uint32((len(c.listener.certificates)*3)+certsLen))
 
-	for _, cert := range certs {
+	for _, cert := range c.listener.certificates {
 		certificates = appendUint24(certificates, uint32(len(cert)))
 		certificates = append(certificates, cert...)
 	}
@@ -178,10 +176,50 @@ func (c *Conn) handshake() error {
 	finishHash.Write(certificates[5:])
 	c.Conn.Write(certificates)
 
+	key := c.listener.key
+	if needsWeak {
+		// Server Key Exchange
+		serverKeyExchange := []byte{
+			0x16,                               // content type (Handshake)
+			clientVersion[0], clientVersion[1], // version
+			0x00, 0xCD, // record length (205)
+			0x0C,             // handshake type (Server Key Exchange)
+			0x00, 0x00, 0xC9, // handshake length (201)
+		}
+
+		// temporary key
+		key, err = rsa.GenerateKey(rand.Reader, 512) // requires rsa1024min=0
+		if err != nil {
+			return err
+		}
+
+		// params
+		params := binary.BigEndian.AppendUint16([]byte{}, uint16(len(key.N.Bytes())))
+		params = append(params, key.N.Bytes()...)
+		params = binary.BigEndian.AppendUint16(params, 3)
+		params = appendUint24(params, uint32(key.E))
+		serverKeyExchange = append(serverKeyExchange, params...)
+
+		// signature
+		paramsMD5 := md5.New()
+		paramsSHA1 := sha1.New()
+		w := io.MultiWriter(paramsMD5, paramsSHA1)
+		w.Write(clientRandom)
+		w.Write(serverRandom)
+		w.Write(params)
+
+		signature, _ := rsa.SignPKCS1v15(nil, c.listener.key, crypto.Hash(0), paramsSHA1.Sum(paramsMD5.Sum(nil)))
+		serverKeyExchange = binary.BigEndian.AppendUint16(serverKeyExchange, uint16(len(signature)))
+		serverKeyExchange = append(serverKeyExchange, signature...)
+
+		finishHash.Write(serverKeyExchange[5:])
+		c.Conn.Write(serverKeyExchange)
+	}
+
 	// Server Hello Done
 	serverHelloDone := []byte{
-		0x16,       // content type (Handshake)
-		0x03, 0x00, // version (SSLv3)
+		0x16,                               // content type (Handshake)
+		clientVersion[0], clientVersion[1], // version
 		0x00, 0x04, // record length (4)
 		0x0E,             // handshake type (Server Hello Done)
 		0x00, 0x00, 0x00, // length (0)
@@ -197,10 +235,13 @@ func (c *Conn) handshake() error {
 	}
 
 	encryptedPreMasterSecret := clientKeyExchange.Fragment[4:]
+	if clientVersionInt == VersionTLS10 {
+		encryptedPreMasterSecret = encryptedPreMasterSecret[2:] // trim length
+	}
 	finishHash.Write(clientKeyExchange.Fragment)
 
 	// decrypt the pre master secret using our RSA key
-	preMasterSecret, err := rsa.DecryptPKCS1v15(nil, certKey, encryptedPreMasterSecret)
+	preMasterSecret, err := rsa.DecryptPKCS1v15(nil, key, encryptedPreMasterSecret)
 	if err != nil {
 		return fmt.Errorf("failed to decrypt pre master secret: %w", err)
 	}
@@ -209,23 +250,23 @@ func (c *Conn) handshake() error {
 	}
 
 	masterSecret := make([]byte, 48)
-	prf30(masterSecret, preMasterSecret, []byte("master secret"), append(clientRandom, serverRandom...))
+	prf(clientVersionInt, masterSecret, preMasterSecret, []byte("master secret"), append(clientRandom, serverRandom...))
 
 	keyLen := 16 // 128-bit
 	if needsWeak {
 		keyLen = 5 // 40-bit
 	}
 
-	_, serverMAC, clientKey, serverKey, _, _ := keysFromMasterSecret(masterSecret, clientRandom, serverRandom, md5.Size, keyLen, 0)
+	_, serverMAC, clientKey, serverKey, _, _ := keysFromMasterSecret(clientVersionInt, masterSecret, clientRandom, serverRandom, md5.Size, keyLen, 0)
 	if needsWeak {
 		clientKey = exportRC4Key(clientKey, clientRandom, serverRandom, true)
 		serverKey = exportRC4Key(serverKey, clientRandom, serverRandom, false)
 	}
 
-	s := session{Conn: c.Conn}
+	s := session{Conn: c.Conn, version: clientVersion}
 
 	// create the MAC function and ciphers
-	s.macFn = ssl30MAC{h: md5.New(), key: serverMAC}
+	s.mac = macMD5(clientVersionInt, serverMAC)
 	s.cipher, _ = rc4.NewCipher(serverKey)
 	s.clientCipher, _ = rc4.NewCipher(clientKey)
 
@@ -246,22 +287,24 @@ func (c *Conn) handshake() error {
 
 	// (server) Change Cipher Spec
 	c.Conn.Write([]byte{
-		0x14,       // content type (Change Cipher Spec)
-		0x03, 0x00, // version (SSLv3)
+		0x14,                               // content type (Change Cipher Spec)
+		clientVersion[0], clientVersion[1], // version
 		0x00, 0x01, // record length (1)
 		0x01, // Change Cipher Spec Message
 	})
 
 	// (server) Finished
+	serverSum := finishHash.serverSum(masterSecret)
+
 	finished := []byte{
-		0x16,       // content type (Handshake)
-		0x03, 0x00, // version (SSLv3)
-		0x00, 0x28, // record length (40)
+		0x16,                               // content type (Handshake)
+		clientVersion[0], clientVersion[1], // version
+		0x00, byte(4 + len(serverSum)), // record length
 	}
-	finished, s.seq = encrypt(s.macFn, s.seq, s.cipher, append([]byte{
-		0x14,             // handshake type (Finished)
-		0x00, 0x00, 0x24, // length (36)
-	}, finishHash.serverSum(masterSecret)...), finished)
+	finished = s.encrypt(append([]byte{
+		0x14,                             // handshake type (Finished)
+		0x00, 0x00, byte(len(serverSum)), // length
+	}, serverSum...), finished)
 
 	c.Conn.Write(finished)
 

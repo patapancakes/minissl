@@ -196,7 +196,7 @@ func (c *Conn) handshake() error {
 
 	// Client Key Exchange
 	clientKeyExchange, err := readRecord(c.Conn)
-	if err != nil || clientKeyExchange.Length < 4 {
+	if err != nil || clientKeyExchange.Length < 6 {
 		return errors.New("failed to read client key exchange")
 	}
 
@@ -225,8 +225,8 @@ func (c *Conn) handshake() error {
 
 	_, serverMAC, clientKey, serverKey, _, _ := keysFromMasterSecret(clientVersionInt, masterSecret, clientRandom, serverRandom, md5.Size, keyLen, 0)
 	if needsWeak {
-		clientKey = exportRC4Key(clientKey, clientRandom, serverRandom, true)
-		serverKey = exportRC4Key(serverKey, clientRandom, serverRandom, false)
+		clientKey = exportKey(clientVersionInt, clientKey, clientRandom, serverRandom, true)
+		serverKey = exportKey(clientVersionInt, serverKey, clientRandom, serverRandom, false)
 	}
 
 	s := session{Conn: c.Conn, version: clientVersionInt}

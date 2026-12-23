@@ -70,7 +70,32 @@ func makeHandshake(msgType byte, body []byte) []byte {
 	return b
 }
 
-func exportRC4Key(key, clientRandom, serverRandom []byte, client bool) []byte {
+func exportKey(version uint16, key, clientRandom, serverRandom []byte, client bool) []byte {
+	exportKey := exportKey10
+	if version == VersionSSL30 {
+		exportKey = exportKey30
+	}
+
+	return exportKey(key, clientRandom, serverRandom, client)
+}
+
+func exportKey10(key, clientRandom, serverRandom []byte, client bool) []byte {
+	label := []byte("client write key")
+	if !client {
+		label = []byte("server write key")
+	}
+
+	seed := make([]byte, 0, len(clientRandom)+len(serverRandom))
+	seed = append(seed, clientRandom...)
+	seed = append(seed, serverRandom...)
+
+	result := make([]byte, 16)
+	prf10(result, key, label, seed)
+
+	return result
+}
+
+func exportKey30(key, clientRandom, serverRandom []byte, client bool) []byte {
 	h := md5.New()
 	h.Write(key)
 	if client {
